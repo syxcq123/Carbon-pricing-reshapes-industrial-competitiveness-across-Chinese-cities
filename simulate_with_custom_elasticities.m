@@ -18,7 +18,6 @@ function [X_out, CO2_out, total_CO2, P_carbon_out, F2_future_out, Z_future_out, 
     % intensity from Mt CO2 per 10,000 RMB to tonnes of CO2 per RMB.
     base_price = ones(42*313,1);
     P_carbon = base_price + carbon_price * L_17 * (intensity * 100);
-    P_carbon2 = reshape(P_carbon, [42,313]);
 
     % Combine the five final-demand categories for each destination.
     F2_17 = zeros(313*42, 313);
@@ -72,18 +71,18 @@ function [X_out, CO2_out, total_CO2, P_carbon_out, F2_future_out, Z_future_out, 
         end
     end
 
-    % Recalculate output, technical coefficients and the Leontief inverse.
     X_input = sum(Z_future,2) + sum(F2_future,2) + EX_17;
-    A_future = Z_future ./ X_input';
-    A_future(isnan(A_future)) = 0; A_future(isinf(A_future)) = 0;
-    L_future = inv(eye(size(A_future)) - A_future);
 
-    F_future = sum(F2_future,2);
-    % Attribute supply-chain emissions to each final-demand destination.
-    Multiplier = diag(intensity)*L_future;
-
-    for i=1:313
-        Carbonfootprint_out(:,i) = Multiplier * F2_future(:,i);
+    % Only callers requesting destination footprints need a second inverse.
+    if nargout >= 7
+        A_future = Z_future ./ X_input';
+        A_future(~isfinite(A_future)) = 0;
+        L_future = inv(eye(size(A_future)) - A_future);
+        Multiplier = diag(intensity) * L_future;
+        Carbonfootprint_out = zeros(13146, 313);
+        for i = 1:313
+            Carbonfootprint_out(:,i) = Multiplier * F2_future(:,i);
+        end
     end
 
     % Report direct emissions by region and sector, then sum across all rows.

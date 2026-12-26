@@ -4,60 +4,22 @@
 %   output and emissions for each of the 313 MRIO regions.
 %
 %   Export regional outcomes and correlations across elasticity cases.
-%   The correlation step uses corr from Statistics and Machine Learning Toolbox.
+%   Pearson correlations use the built-in MATLAB corrcoef function.
 %   See also SIMULATE_WITH_CUSTOM_ELASTICITIES.
 
 clear; clc;
 
-%% 1. Load the 2017 MRIO table and direct CO2 emissions
-load('China city MRIO_2017.mat');
-% Each row contains 42 sectors for one region. Stack sectors within regions.
-CO2 = xlsread('data_input.xlsx','CO2_2017');
-CO2_2 = reshape(CO2', [42*313,1]);
-
-F_17  = MRIO.F;
-Z_17  = MRIO.Z;
-EX_17 = MRIO.Export;
-VA_17 = MRIO.VA(5,1:13146)';
-
-X_17 = sum(F_17,2) + sum(Z_17,2) + EX_17;
-
-% Form the technical coefficients and the baseline Leontief inverse.
-A_17 = Z_17 ./ X_17';
-A_17(isnan(A_17)) = 0;
-A_17(isinf(A_17)) = 0;
-L_17 = inv(eye(size(A_17)) - A_17);
-
-va_ratio = VA_17 ./ X_17;
-va_ratio(isnan(va_ratio)) = 0;
-va_ratio(isinf(va_ratio)) = 0;
-
-intensity_base = CO2_2 ./ X_17;
-intensity_base(isnan(intensity_base)) = 0;
-intensity_base(isinf(intensity_base)) = 0;
-
-%% 2. Convert intensity reductions to multipliers
-% Read percentage reductions for 150, 200, 300 and 500 RMB/t CO2 in order.
-[~, ~, raw] = xlsread('intensity change2.xlsx');
-intensity_percent = cell2mat(raw(2:end,2:5));
-intensity_ratio = 1 - intensity_percent / 100;
-% Prepend a multiplier of one for the zero-price baseline.
-intensity_ratio = [ones(42,1), intensity_ratio];
-
-%% 3. Select the 500 RMB/t CO2 case and apply the sector multipliers
-% The 42 rows follow MRIO sector order. Columns follow carbon_price_list.
-Final_change = xlsread("F_change_by_carbonprice.xlsx");
-
-carbon_price_list = [0, 150, 200, 300, 500];
+%% 1. Use the same Full inputs and price mapping as the main simulation
+m = load_full_inputs();
 target_cp = 500;
-s = find(carbon_price_list == target_cp);
-carbon_price = carbon_price_list(s);
+s = find(m.prices == target_cp);
+carbon_price = m.prices(s);
 
 % Apply the same sector multipliers to all regions before trade reallocation.
-intensity_adjusted = intensity_base .* repmat(intensity_ratio(:,s), 313, 1);
-F_adjusted = F_17 .* repmat(Final_change(:,s), 313, size(F_17,2));
+intensity_adjusted = m.intensity_base .* repmat(m.intensity_ratio(:,s), 313, 1);
+F_adjusted = m.F .* repmat(m.Final_change(:,s), 313, size(m.F,2));
 
-%% 4. Define baseline, low and high substitution elasticities
+%% 2. Define baseline, low and high substitution elasticities
 % Each entry is the baseline elasticity of one MRIO sector in S1 to S42 order.
 sigma_base = [
     1.5
@@ -110,15 +72,15 @@ sigma_high = sigma_base * 1.3;
 sigma_names = {'baseline','low','high'};
 sigma_list = {sigma_base, sigma_low, sigma_high};
 
-%% 5. Calculate the zero-price reference using baseline elasticities
-[X0, CO20, E0, ~, ~, ~, ~, ~] = simulate_with_custom_elasticities( ...
-    0, intensity_base, F_17, Z_17, L_17, EX_17, sigma_base);
+%% 3. Calculate the zero-price reference using baseline elasticities
+[X0, CO20] = simulate_with_custom_elasticities( ...
+    0, m.intensity_base, m.F, m.Z, m.L, m.EX, sigma_base);
 
 X0_city = sum(reshape(X0, [42,313])', 2);
 CO20_city = sum(reshape(CO20, [42,313])', 2);
 
-%% 6. Evaluate all three elasticity cases at the target price
-result_table = table();
+%% 4. Evaluate all three elasticity cases at the target price
+case_tables = cell(numel(sigma_list),1);
 
 for k = 1:length(sigma_list)
     sigma_current = sigma_list{k};
@@ -126,8 +88,8 @@ for k = 1:length(sigma_list)
 
     fprintf('Simulating the %s elasticity case at %d RMB/t CO2.\n', scenario_name, carbon_price);
 
-    [Xk, CO2k, Ek, Pk, F2k, Zk, CFk, price_ratiok] = simulate_with_custom_elasticities( ...
-        carbon_price, intensity_adjusted, F_adjusted, Z_17, L_17, EX_17, sigma_current);
+    [Xk, CO2k] = simulate_with_custom_elasticities( ...
+        carbon_price, intensity_adjusted, F_adjusted, m.Z, m.L, m.EX, sigma_current);
 
     % Compute output changes in percent and reductions in Mt CO2.
     X_city = sum(reshape(Xk, [42,313])', 2);
@@ -138,12 +100,12 @@ for k = 1:length(sigma_list)
 
     % Use the baseline Leontief inverse to calculate carbon costs.
     % The factor 100 converts Mt CO2 times RMB/t CO2 to units of 10,000 RMB.
-    CO2_complete = L_17 * CO2k;
+    CO2_complete = m.L * CO2k;
     delta_C = carbon_price * CO2_complete * 100;
 
     delta_C_matrix = reshape(delta_C, [42,313])';
 
-    VA_new = va_ratio .* Xk;
+    VA_new = m.va_ratio .* Xk;
     VA_new_matrix = reshape(VA_new, [42,313])';
 
     CVA_matrix = delta_C_matrix ./ VA_new_matrix;
@@ -159,9 +121,9 @@ for k = 1:length(sigma_list)
     end
 
     % Export one value per MRIO region for each outcome.
-    writematrix(OutputChangePct, sprintf('sensitivity_output_change_%s_CP_%d.csv', scenario_name, carbon_price));
-    writematrix(CO2Reduction, sprintf('sensitivity_CO2_reduction_%s_CP_%d.csv', scenario_name, carbon_price));
-    writematrix(CVA_city, sprintf('sensitivity_CVA_city_%s_CP_%d.csv', scenario_name, carbon_price));
+    writematrix(OutputChangePct, fullfile(m.out, sprintf('sensitivity_output_change_%s_CP_%d.csv', scenario_name, carbon_price)));
+    writematrix(CO2Reduction, fullfile(m.out, sprintf('sensitivity_CO2_reduction_%s_CP_%d.csv', scenario_name, carbon_price)));
+    writematrix(CVA_city, fullfile(m.out, sprintf('sensitivity_CVA_city_%s_CP_%d.csv', scenario_name, carbon_price)));
 
     % CityID covers 309 cities and four province-level regions.
     T = table( ...
@@ -178,37 +140,48 @@ for k = 1:length(sigma_list)
         'Output','OutputChangePct','CO2','CO2Reduction','CVA'} ...
     );
 
-    result_table = [result_table; T];
+    case_tables{k} = T;
 end
 
-writetable(result_table, sprintf('sensitivity_city_results_CP_%d.csv', carbon_price));
+%% 5. Keep regional results and also report the 309-city sample for Figure S1
+result_table = vertcat(case_tables{:});
+writetable(result_table, fullfile(m.out, sprintf('sensitivity_city_results_CP_%d.csv', target_cp)));
+[keep, compact_id] = ismember(result_table.CityID, m.city_rows);
+cities = result_table(keep,:);
+cities.CityID = compact_id(keep);
+writetable(cities, fullfile(m.out, sprintf('sensitivity_city_results_309_CP_%d.csv', target_cp)));
 
-%% 7. Compare the low and high cases with baseline elasticities
-% Calculate Pearson correlations across the 313 regions at the same price.
-T = result_table;
+regional_r = correlations(result_table);
+city_r = correlations(cities);
+writetable(regional_r, fullfile(m.out, sprintf('sensitivity_correlation_CP_%d.csv', target_cp)));
+writetable(city_r, fullfile(m.out, sprintf('sensitivity_correlation_309_CP_%d.csv', target_cp)));
+disp('Sensitivity correlations for the 309 cities:');
+disp(city_r);
 
-T_base = T(T.ElasticityScenario == "baseline", :);
-T_low  = T(T.ElasticityScenario == "low", :);
-T_high = T(T.ElasticityScenario == "high", :);
+function corr_table = correlations(T)
+    T_base = T(T.ElasticityScenario == "baseline", :);
+    T_low  = T(T.ElasticityScenario == "low", :);
+    T_high = T(T.ElasticityScenario == "high", :);
 
-corr_output_low  = corr(T_base.OutputChangePct, T_low.OutputChangePct, 'Rows','complete');
-corr_output_high = corr(T_base.OutputChangePct, T_high.OutputChangePct, 'Rows','complete');
+    corr_output_low  = pearson(T_base.OutputChangePct, T_low.OutputChangePct);
+    corr_output_high = pearson(T_base.OutputChangePct, T_high.OutputChangePct);
 
-corr_cva_low  = corr(T_base.CVA, T_low.CVA, 'Rows','complete');
-corr_cva_high = corr(T_base.CVA, T_high.CVA, 'Rows','complete');
+    corr_cva_low  = pearson(T_base.CVA, T_low.CVA);
+    corr_cva_high = pearson(T_base.CVA, T_high.CVA);
 
-corr_co2_low  = corr(T_base.CO2Reduction, T_low.CO2Reduction, 'Rows','complete');
-corr_co2_high = corr(T_base.CO2Reduction, T_high.CO2Reduction, 'Rows','complete');
+    corr_co2_low  = pearson(T_base.CO2Reduction, T_low.CO2Reduction);
+    corr_co2_high = pearson(T_base.CO2Reduction, T_high.CO2Reduction);
 
-corr_table = table( ...
-    ["low";"high"], ...
-    [corr_output_low; corr_output_high], ...
-    [corr_cva_low; corr_cva_high], ...
-    [corr_co2_low; corr_co2_high], ...
-    'VariableNames', {'ElasticityScenario','Corr_OutputChange','Corr_CVA','Corr_CO2Reduction'} ...
-);
+    corr_table = table( ...
+        ["low";"high"], ...
+        [corr_output_low; corr_output_high], ...
+        [corr_cva_low; corr_cva_high], ...
+        [corr_co2_low; corr_co2_high], ...
+        'VariableNames', {'ElasticityScenario','Corr_OutputChange','Corr_CVA','Corr_CO2Reduction'} ...
+    );
+end
 
-writetable(corr_table, sprintf('sensitivity_correlation_CP_%d.csv', carbon_price));
-
-disp('Elasticity sensitivity analysis complete.');
-disp(corr_table);
+function r = pearson(x, y)
+    R = corrcoef(x, y, 'Rows', 'complete');
+    r = R(1,2);
+end

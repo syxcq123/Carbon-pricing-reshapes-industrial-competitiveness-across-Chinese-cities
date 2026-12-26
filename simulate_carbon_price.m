@@ -153,21 +153,18 @@ function [X_out, CO2_out, total_CO2, P_carbon_out, F2_future_out, Z_future_out, 
         end
     end
 
-    % Recalculate output, technical coefficients and the Leontief inverse.
     X_input = sum(Z_future,2) + sum(F2_future,2) + EX_17;
-    A_future = Z_future ./ X_input';
-    A_future(isnan(A_future)) = 0;
-    A_future(isinf(A_future)) = 0;
 
-    I = eye(size(A_future));
-    L_future = inv(I - A_future);
-    F_future = sum(F2_future,2);
-
-    % Attribute supply-chain emissions to each final-demand destination.
-    Multiplier = diag(intensity) * L_future;
-    Carbonfootprint_out = zeros(n_total, n_city);
-    for i = 1:n_city
-        Carbonfootprint_out(:,i) = Multiplier * F2_future(:,i);
+    % Only callers requesting destination footprints need a second inverse.
+    if nargout >= 7
+        A_future = Z_future ./ X_input';
+        A_future(~isfinite(A_future)) = 0;
+        L_future = inv(eye(size(A_future)) - A_future);
+        Multiplier = diag(intensity) * L_future;
+        Carbonfootprint_out = zeros(n_total, n_city);
+        for i = 1:n_city
+            Carbonfootprint_out(:,i) = Multiplier * F2_future(:,i);
+        end
     end
 
     % Report direct emissions by region and sector, then sum across all rows.

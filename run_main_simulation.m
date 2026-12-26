@@ -8,56 +8,18 @@
 %   Export regional output, emissions and carbon cost per unit of value added
 %   (CVA) for the 42 sectors and eight sector groups.
 %
-%   Run from the folder containing the MAT file and three input workbooks.
+%   Set FULL_INPUT_DIR or run from the folder with the four inputs.
+%   See LOAD_FULL_INPUTS for the fixed scenario order and file names.
 %   See also SIMULATE_CARBON_PRICE, RUN_CITY_DECOMPOSITION.
 
 clear; clc;
 
-%% 1. Load the 2017 MRIO table and direct CO2 emissions
-load('China city MRIO_2017.mat');
-% Each row contains 42 sectors for one region. Stack sectors within regions.
-CO2 = xlsread('data_input.xlsx','CO2_2017');
-CO2_2 = reshape(CO2', [42*313,1]);
+%% 1. Load the baseline and scenario multipliers
+m = load_full_inputs();
+num_scenarios = numel(m.prices);
+sector_demand = sum(reshape(sum(m.F, 2), 42, 313), 2);
 
-F_17  = MRIO.F;
-Z_17  = MRIO.Z;
-EX_17 = MRIO.Export;
-VA_17 = MRIO.VA(5,1:13146)';
-
-X_17 = sum(F_17,2) + sum(Z_17,2) + EX_17;
-
-% Form the technical coefficients and the baseline Leontief inverse.
-A_17 = Z_17 ./ X_17';
-A_17(isnan(A_17)) = 0;
-A_17(isinf(A_17)) = 0;
-L_17 = inv(eye(size(A_17)) - A_17);
-
-% The 42 rows follow MRIO sector order. Columns follow carbon_price_list.
-Final_change = xlsread("F_change_by_carbonprice.xlsx");
-
-% Baseline direct emissions intensity in Mt CO2 per 10,000 RMB of output.
-intensity_base = CO2_2 ./ X_17;
-intensity_base(isnan(intensity_base)) = 0;
-intensity_base(isinf(intensity_base)) = 0;
-
-% Keep the baseline value-added share of output for each region and sector.
-va_ratio = VA_17 ./ X_17;
-va_ratio(isnan(va_ratio)) = 0;
-va_ratio(isinf(va_ratio)) = 0;
-
-%% 2. Convert intensity reductions to multipliers
-% Read percentage reductions for 150, 200, 300 and 500 RMB/t CO2 in order.
-[~, ~, raw] = xlsread('intensity change2.xlsx');
-intensity_percent = cell2mat(raw(2:end,2:5));
-intensity_ratio = 1 - intensity_percent / 100;
-% Prepend a multiplier of one for the zero-price baseline.
-intensity_ratio = [ones(42,1), intensity_ratio];
-
-%% 3. Set carbon prices in RMB per tonne of CO2
-carbon_price_list = [0, 150, 200, 300, 500];
-num_scenarios = length(carbon_price_list);
-
-%% 4. Allocate result arrays and assign sectors to the eight groups
+%% 2. Allocate result arrays and assign sectors to the eight groups
 % Store the price, technology effect, demand effect, trade effect and total reduction.
 decomp_total = zeros(num_scenarios, 5);
 
@@ -131,31 +93,50 @@ sector_group = [
     8
 ];
 
-%% 5. Decompose emission reductions at each carbon price
+%% 3. Decompose emission reductions at each carbon price
 for s = 1:num_scenarios
-    carbon_price = carbon_price_list(s);
+    carbon_price = m.prices(s);
 
     fprintf('Simulating a carbon price of %d RMB/t CO2.\n', carbon_price);
 
     % Apply the same sector multipliers to all regions before trade reallocation.
-    intensity_adjusted = intensity_base .* repmat(intensity_ratio(:,s), 313, 1);
-    F_adjusted = F_17 .* repmat(Final_change(:,s), 313, size(F_17,2));
+    intensity_adjusted = m.intensity_base .* repmat(m.intensity_ratio(:,s), 313, 1);
+    F_adjusted = m.F .* repmat(m.Final_change(:,s), 313, size(m.F,2));
 
     % E0 uses baseline intensity, final demand and sourcing at zero carbon price.
-    [X0, CO20, E0, ~, ~, ~, ~, ~] = simulate_carbon_price( ...
-        0, intensity_base, F_17, Z_17, L_17, EX_17, 0);
+    [X0, ~, E0] = simulate_carbon_price( ...
+        0, m.intensity_base, m.F, m.Z, m.L, m.EX, 0);
 
     % E1 changes emissions intensity while holding demand and sourcing fixed.
-    [X1, CO21, E1, ~, ~, ~, ~, ~] = simulate_carbon_price( ...
-        carbon_price, intensity_adjusted, F_17, Z_17, L_17, EX_17, 0);
+    [~, ~, E1] = simulate_carbon_price( ...
+        carbon_price, intensity_adjusted, m.F, m.Z, m.L, m.EX, 0);
 
     % E2 also adjusts final demand, retaining the original sourcing shares.
-    [X2, CO22, E2, ~, ~, ~, ~, ~] = simulate_carbon_price( ...
-        carbon_price, intensity_adjusted, F_adjusted, Z_17, L_17, EX_17, 0);
+    [X2, ~, E2] = simulate_carbon_price( ...
+        carbon_price, intensity_adjusted, F_adjusted, m.Z, m.L, m.EX, 0);
 
     % E3 also reallocates final and intermediate purchases across suppliers.
-    [X3, CO23, E3, P3, F2_3, Z3, CF3, price_ratio3] = simulate_carbon_price( ...
-        carbon_price, intensity_adjusted, F_adjusted, Z_17, L_17, EX_17, 1);
+    [X3, CO23, E3] = simulate_carbon_price( ...
+        carbon_price, intensity_adjusted, F_adjusted, m.Z, m.L, m.EX, 1);
+
+    % Sourcing reallocates output within each sector. Its national net change
+    % must therefore equal that sector's change in aggregate final demand.
+    delta_output = sum(reshape(X3 - X0, 42, 313), 2);
+    delta_demand = sector_demand .* (m.Final_change(:,s) - 1);
+    assert(all(abs(delta_output - delta_demand) < 1e-8 * max(abs(sector_demand), 1e4)), ...
+           'Full scenario fails the sectoral demand balance at %d RMB/t.', carbon_price);
+
+    % Figure 2d isolates the trade component at a fixed adjusted demand.
+    % Allocate each net loss across destinations in proportion to net gains.
+    if carbon_price == 500
+        trade_change = reshape(X3 - X2, 42, 313)';
+        net = sum(trade_change, 2);
+        losses = max(-net, 0);
+        gains = max(net, 0);
+        assert(sum(gains) > 0 && abs(sum(net)) < 1e-8 * sum(gains), ...
+               'Unbalanced regional transfers at 500 RMB/t.');
+        transfers = losses * gains' / sum(gains);
+    end
 
     % Differences between successive states give the three effects in Mt CO2.
     intensity_effect = E0 - E1;
@@ -174,11 +155,11 @@ for s = 1:num_scenarios
 
     % Use the baseline Leontief inverse to calculate carbon costs.
     % The factor 100 converts Mt CO2 times RMB/t CO2 to units of 10,000 RMB.
-    CO2_complete3 = L_17 * CO23;
+    CO2_complete3 = m.L * CO23;
     delta_C3 = carbon_price * CO2_complete3 * 100;
 
     delta_C_matrix3 = reshape(delta_C3, [42,313])';
-    VA_new3 = va_ratio .* X3;
+    VA_new3 = m.va_ratio .* X3;
     VA_new_matrix3 = reshape(VA_new3, [42,313])';
 
     % CVA is a ratio. Multiply by 100 to express it as a percentage.
@@ -217,7 +198,7 @@ for s = 1:num_scenarios
     CO2_city_sector_8_full(:,:,s) = CO2_city_sector_8;
 end
 
-%% 6. Express each effect as a share of the total reduction
+%% 4. Express each effect as a share of the total reduction
 % Only columns 2 to 4 are percentages. Column 5 remains in Mt CO2.
 decomp_share = decomp_total;
 for s = 1:num_scenarios
@@ -229,88 +210,69 @@ for s = 1:num_scenarios
     end
 end
 
-%% 7. Export the national decomposition and regional results
-writematrix(decomp_total, 'CO2_decomposition_by_carbon_price.csv');
-writematrix(decomp_share, 'CO2_decomposition_share_by_carbon_price.csv');
+%% 5. Write the original 313-region arrays from the Full scenario
+writematrix(decomp_total, fullfile(m.out, 'CO2_decomposition_by_carbon_price.csv'));
+writematrix(decomp_share, fullfile(m.out, 'CO2_decomposition_share_by_carbon_price.csv'));
+writematrix(trade_change, fullfile(m.out, 'delta_X_city_sector_trade_effect_CP_500.csv'));
+writematrix(transfers, fullfile(m.out, 'industry_transfer_matrix_city_CP_500.csv'));
+
+% Each file contains regions in the original order and one column per sector.
+fields = {'X_city_sector_full', 'CO2_city_sector_full', 'CVA_city_sector_full', ...
+          'X_city_sector_8', 'CO2_city_sector_8', 'CVA_city_sector_8', ...
+          'carbon_cost_city_sector_8', 'VA_city_sector_8'};
+arrays = {X_city_sector_full, CO2_city_sector_full, CVA_city_sector_full, ...
+          X_city_sector_8_full, CO2_city_sector_8_full, CVA_city_sector_8_full, ...
+          carbon_cost_8_full, VA_8_full};
+for s = 1:num_scenarios
+    for k = 1:numel(fields)
+        file = sprintf('%s_%d.csv', fields{k}, m.prices(s));
+        writematrix(arrays{k}(:,:,s), fullfile(m.out, file));
+    end
+end
+T_group = table((1:num_groups)', group_names, 'VariableNames', {'GroupID','GroupName'});
+writetable(T_group, fullfile(m.out, 'sector_8_group_names.csv'));
+
+%% 6. Report all eight groups and the city-only sample
+% Use the Full zero-price output and emissions as reference values.
+rows = m.city_rows;
+city_id = (1:numel(rows))';
+baseline_X = sum(X_city_sector_full(rows,:,1), 2);
+baseline_CO2 = sum(CO2_city_sector_full(rows,:,1), 2);
+assert(all(baseline_X > 0), 'Nonpositive city output in the reference case.');
+[region, group] = ndgrid(1:313, 1:num_groups);
+[city, sector] = ndgrid(city_id, 1:42);
+group_tables = cell(num_scenarios,1);
+city_tables = cell(num_scenarios,1);
+sector_tables = cell(num_scenarios-1,1);
 
 for s = 1:num_scenarios
-    cp = carbon_price_list(s);
+    cp = m.prices(s);
+    values = cellfun(@(a) reshape(a(:,:,s), [], 1), arrays([4,5,7,8,6]), ...
+                     'UniformOutput', false);
+    group_tables{s} = table(repmat(cp,numel(region),1), region(:), group(:), ...
+        group_names(group(:)), values{:}, 'VariableNames', ...
+        {'CarbonPrice','CityID','GroupID','GroupName','Output','CO2','CarbonCost','VA','CVA'});
 
-    % Export one column per MRIO sector.
-    writematrix(X_city_sector_full(:,:,s), ...
-        sprintf('X_city_sector_full_%d.csv', cp));
-
-    writematrix(CO2_city_sector_full(:,:,s), ...
-        sprintf('CO2_city_sector_full_%d.csv', cp));
-
-    writematrix(CVA_city_sector_full(:,:,s), ...
-        sprintf('CVA_city_sector_full_%d.csv', cp));
-
-    % Export one column per sector group.
-    writematrix(X_city_sector_8_full(:,:,s), ...
-        sprintf('X_city_sector_8_%d.csv', cp));
-
-    writematrix(CO2_city_sector_8_full(:,:,s), ...
-        sprintf('CO2_city_sector_8_%d.csv', cp));
-
-    writematrix(CVA_city_sector_8_full(:,:,s), ...
-        sprintf('CVA_city_sector_8_%d.csv', cp));
-
-    writematrix(carbon_cost_8_full(:,:,s), ...
-        sprintf('carbon_cost_city_sector_8_%d.csv', cp));
-
-    writematrix(VA_8_full(:,:,s), ...
-        sprintf('VA_city_sector_8_%d.csv', cp));
+    % The following two files use compact IDs 1 to 309 in retained MRIO order.
+    X = X_city_sector_full(rows,:,s);
+    CVA = CVA_city_sector_full(rows,:,s);
+    output = sum(X,2);
+    CO2 = sum(CO2_city_sector_full(rows,:,s),2);
+    VA = sum(VA_8_full(rows,:,s),2);
+    assert(all(output > 0 & VA > 0), 'Nonpositive city output or value added.');
+    city_cva = sum(carbon_cost_8_full(rows,:,s),2) ./ VA;
+    city_tables{s} = table(repmat(cp,numel(rows),1), city_id, output, ...
+        100*(output - baseline_X)./baseline_X, CO2, baseline_CO2 - CO2, city_cva, ...
+        'VariableNames', {'CarbonPrice','CityID','Output','OutputChangePct', ...
+                          'CO2','CO2Reduction','CVA'});
+    if cp > 0
+        share = X ./ output;
+        scenario = repmat("CP_" + string(cp), numel(city), 1);
+        sector_tables{s-1} = table(city(:), sector(:), X(:), share(:), CVA(:), scenario, ...
+            'VariableNames', {'CityID','SectorID','X_Value','X_Share','CVA','Scenario'});
+    end
 end
-
-% GroupID identifies the corresponding column in the eight-group files.
-T_group = table((1:num_groups)', group_names, ...
-    'VariableNames', {'GroupID','GroupName'});
-writetable(T_group, 'sector_8_group_names.csv');
-
-disp('National decomposition complete.');
-disp('Output files');
-disp('- CO2_decomposition_by_carbon_price.csv');
-disp('- CO2_decomposition_share_by_carbon_price.csv');
-disp('- X_city_sector_full_*.csv');
-disp('- CO2_city_sector_full_*.csv');
-disp('- CVA_city_sector_full_*.csv');
-
-%% 8. Combine prices, regions and sector groups in a single table
-output_table_8 = table();
-
-for s = 1:num_scenarios
-    cp = carbon_price_list(s);
-
-    CVA_8 = CVA_city_sector_8_full(:,:,s);
-    X_8   = X_city_sector_8_full(:,:,s);
-    CO2_8 = CO2_city_sector_8_full(:,:,s);
-    CC_8  = carbon_cost_8_full(:,:,s);
-    VA8   = VA_8_full(:,:,s);
-
-    % CityID includes all 313 MRIO regions in their original order.
-    [CityID, GroupID] = ndgrid(1:313, 1:num_groups);
-
-    GroupName = group_names(GroupID(:));
-
-    T = table( ...
-        repmat(cp, numel(CVA_8), 1), ...
-        CityID(:), ...
-        GroupID(:), ...
-        GroupName, ...
-        X_8(:), ...
-        CO2_8(:), ...
-        CC_8(:), ...
-        VA8(:), ...
-        CVA_8(:), ...
-        'VariableNames', { ...
-        'CarbonPrice','CityID','GroupID','GroupName', ...
-        'Output','CO2','CarbonCost','VA','CVA'} ...
-    );
-
-    output_table_8 = [output_table_8; T];
-end
-
-writetable(output_table_8, 'CVA_city_sector_8_long_all_scenarios.csv');
-
-disp('Saved results for the eight sector groups in CVA_city_sector_8_long_all_scenarios.csv.');
+writetable(vertcat(group_tables{:}), fullfile(m.out, 'CVA_city_sector_8_long_all_scenarios.csv'));
+writetable(vertcat(city_tables{:}), fullfile(m.out, 'city_results_full_309.csv'));
+writetable(vertcat(sector_tables{:}), fullfile(m.out, 'city_sector_three_indicators_full_309.csv'));
+disp('Full simulation complete.');
